@@ -411,6 +411,33 @@ export class CodebergStorage {
     throw exhausted;
   }
 
+  /**
+   * Incremental refresh for a warm instance: skips the (large) snapshot read
+   * and only fetches journal entries newer than `journalSeq`, applying them to
+   * `database` in place. Returns null when the pending entries are not
+   * contiguous with what we hold (another instance compacted them into a newer
+   * snapshot), in which case the caller must do a full load().
+   */
+  async loadSince(database, journalSeq) {
+    const pending = (await this.listJournalMeta())
+      .map((entry) => ({ ...entry, seq: parseJournalFileName(entry.name) }))
+      .filter((entry) => entry.seq > journalSeq);
+
+    if (pending.length === 0) return { database, journalSeq };
+
+    if (pending[0].seq !== journalSeq + 1 || pending.some((e, i) => e.seq !== pending[0].seq + i)) {
+      return null;
+    }
+
+    let seq = journalSeq;
+    for (const op of await this.readJournalOps(pending.map((entry) => entry.name))) {
+      applyJournalOperation(database, op);
+      if (op.seq > seq) seq = op.seq;
+    }
+    database.journalSeq = seq;
+    return { database, journalSeq: seq };
+  }
+
   async load() {
     let base = await this.readSnapshot();
 

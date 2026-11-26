@@ -51,7 +51,7 @@ export function createApp({ env = process.env, storage, mode = LONG_MODE, log = 
   const serverless = mode === SERVERLESS_MODE;
   const snapshotEvery = positiveNumber(env.JOURNAL_SNAPSHOT_EVERY ?? env.SNAPSHOT_OPS, 10);
   const compactJournalEnabled = env.JOURNAL_COMPACT !== "false";
-  const cacheTtlMs = serverless ? positiveNumber(env.SERVERLESS_CACHE_MS, 0) : Number.POSITIVE_INFINITY;
+  const cacheTtlMs = serverless ? positiveNumber(env.SERVERLESS_CACHE_MS, 2000) : Number.POSITIVE_INFINITY;
 
   const sync = {
     database: null,
@@ -118,8 +118,18 @@ export function createApp({ env = process.env, storage, mode = LONG_MODE, log = 
     return run;
   }
 
-  async function ensureFresh({ force = false } = {}) {
-    if (!force && sync.database && Date.now() - sync.loadedAt < cacheTtlMs) return sync;
+  let refreshing = null;
+
+  async function refreshFromStorage() {
+    // Warm instance: pull only the journal entries we have not seen yet.
+    if (sync.database && typeof storage.loadSince === "function") {
+      const inc = await storage.loadSince(sync.database, sync.journalSeq);
+      if (inc) {
+        sync.journalSeq = inc.journalSeq;
+        sync.loadedAt = Date.now();
+        return;
+      }
+    }
 
     const loaded = await storage.load();
     sync.database = loaded.database;
@@ -131,6 +141,23 @@ export function createApp({ env = process.env, storage, mode = LONG_MODE, log = 
     sync.pendingOps = [];
     sync.opsSinceSnapshot = 0;
     sync.loadedAt = Date.now();
+  }
+
+  async function ensureFresh({ force = false } = {}) {
+    if (!force && sync.database && Date.now() - sync.loadedAt < cacheTtlMs) return sync;
+
+    // Concurrent requests share one storage round trip instead of each
+    // reloading the whole database from the git host.
+    if (refreshing) {
+      await refreshing.catch(() => {});
+      if (!force && sync.database && Date.now() - sync.loadedAt < cacheTtlMs) return sync;
+    }
+
+    const run = refreshFromStorage().finally(() => {
+      if (refreshing === run) refreshing = null;
+    });
+    refreshing = run;
+    await run;
     return sync;
   }
 
@@ -189,6 +216,9 @@ export function createApp({ env = process.env, storage, mode = LONG_MODE, log = 
           await denseSnapshot();
           return { ok: true, seq };
         } catch (error) {
+          // The in-memory copy already has this unpersisted change applied;
+          // discard it so the next refresh rebuilds from storage.
+          sync.database = null;
           if (error.conflict || error.status === 409 || error.status === 422) {
             continue;
           }
