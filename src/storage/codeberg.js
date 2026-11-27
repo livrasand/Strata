@@ -119,7 +119,7 @@ export class CodebergStorage {
         if (!response.ok) {
           const body = await response.text();
           const error = new Error(
-            `Codeberg API (${this.labelFor(url, options)}) returned ${response.status}: ${body.slice(0, 200)}`
+            `Codeberg API (${this.labelFor(url, options)}) returned ${response.status}: ${body.slice(0, 500)}`
           );
           error.status = response.status;
 
@@ -345,13 +345,26 @@ export class CodebergStorage {
     try {
       await this.request(url, { method: "POST", body: JSON.stringify(payload) });
     } catch (error) {
-      if (error.status !== 409 && error.status !== 422) {
+      // A 409/422 means the journal file already exists (another instance won
+      // the race). A 403 "PushRejected" is the git host rejecting the internal
+      // push the Contents API performs — under concurrent serverless writers
+      // this is almost always a transient ref lock ("cannot lock ref"), not a
+      // permissions problem. Both are retryable conflicts: surface a conflict
+      // so the caller reloads fresh and re-attempts with a new sequence number.
+      const pushRejected = error.status === 403 && /pushreject/i.test(error.message ?? "");
+      if (error.status !== 409 && error.status !== 422 && !pushRejected) {
         throw error;
       }
 
       if (strict) {
         if (await this.journalOpExists(name)) {
           const conflict = new Error(`Journal sequence ${op.seq} already exists: ${name}`);
+          conflict.status = 409;
+          conflict.conflict = true;
+          throw conflict;
+        }
+        if (pushRejected) {
+          const conflict = new Error(`Push rejected by git host (transient): ${error.message}`);
           conflict.status = 409;
           conflict.conflict = true;
           throw conflict;

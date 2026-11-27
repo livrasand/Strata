@@ -220,6 +220,10 @@ export function createApp({ env = process.env, storage, mode = LONG_MODE, log = 
           // discard it so the next refresh rebuilds from storage.
           sync.database = null;
           if (error.conflict || error.status === 409 || error.status === 422) {
+            // Back off so a transient remote ref lock (Codeberg "PushRejected")
+            // can clear before the next attempt; the forced reload below also
+            // re-reads the latest sequence number.
+            await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
             continue;
           }
 
